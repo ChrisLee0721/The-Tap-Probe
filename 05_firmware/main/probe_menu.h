@@ -65,6 +65,9 @@ void probe_mqtt_pump(void);
 /* Continuous 6.66 kHz sample batches (one message per FIFO drain).  Only sends
  * while the wave-stream switch is on; see cmd "wave_stream". */
 void probe_mqtt_publish_stream(const int16_t *xyz, int frames, int fs);
+/* Drains the batch staged by probe_mqtt_publish_stream().  Called from a
+ * dedicated task, never from the capture path. */
+void probe_mqtt_stream_pump(void);
 
 /* ---- state queries the display and the summary publisher need -------- */
 

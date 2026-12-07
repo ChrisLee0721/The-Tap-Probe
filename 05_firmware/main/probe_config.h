@@ -480,6 +480,25 @@
 #  define PROBE_WIFI_PASS_DEFAULT   ""
 #endif
 
+/* Networks the firmware knows about without being told.  Whatever the joystick
+ * last saved sits in NVS and is tried first; these entries are the fallbacks,
+ * in order.  One line per access point: { "ssid", "passphrase" }.  Adding a
+ * second network here means a board can walk from a phone hotspot to the
+ * bench router without anyone touching the menu.
+ *
+ *   #define PROBE_WIFI_FALLBACKS \
+ *       { { PROBE_WIFI_SSID_DEFAULT, PROBE_WIFI_PASS_DEFAULT }, \
+ *         { "Bench-AP", "benchpass" } }
+ *
+ * Keep the list short: each entry is a full retry round before the next. */
+#ifndef PROBE_WIFI_FALLBACKS
+#  define PROBE_WIFI_FALLBACKS \
+    { { PROBE_WIFI_SSID_DEFAULT, PROBE_WIFI_PASS_DEFAULT } }
+#endif
+
+/* Failed connection attempts on one network before moving to the next entry. */
+#define PROBE_WIFI_TRIES_PER_NET    3
+
 #define PROBE_WIFI_MAX_RETRY        8       /* per backoff round                */
 #define PROBE_WIFI_BACKOFF_MIN_MS   1000
 #define PROBE_WIFI_BACKOFF_MAX_MS   60000
@@ -575,7 +594,11 @@
  * itself is served on 8080 and is NOT an MQTT endpoint -- do not publish to it.
  * Override at run time with the console command `setmqtt <uri>` (stored in NVS).
  * ========================================================================= */
-#define PROBE_MQTT_BROKER_URI_DEFAULT   "mqtt://192.168.3.12:1883"
+#ifdef PROBE_SECRETS_BROKER
+#  define PROBE_MQTT_BROKER_URI_DEFAULT   PROBE_SECRETS_BROKER
+#else
+#  define PROBE_MQTT_BROKER_URI_DEFAULT   "mqtt://192.168.3.12:1883"
+#endif
 #define PROBE_MQTT_CLIENT_ID_PREFIX     "probe-"
 #define PROBE_MQTT_STATUS_PERIOD_MS     30000
 

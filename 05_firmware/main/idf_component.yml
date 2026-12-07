@@ -1,0 +1,11 @@
+## IDF component manifest for the main component.
+##
+## ESP-IDF 6.x no longer ships esp-mqtt in the core tree: it is a managed
+## component that the build fetches from components.espressif.com into
+## managed_components/ (git-ignored).  Without this file a clean checkout
+## fails with "Failed to resolve component 'mqtt' required by component
+## 'main'".
+dependencies:
+  idf:
+    version: ">=5.0"
+  espressif/mqtt: "^1.1.0"

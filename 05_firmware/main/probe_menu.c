@@ -241,6 +241,9 @@ static volatile bool s_tap_stream = true;
 static volatile bool s_wave_stream_on;
 static uint32_t      s_stream_seq;
 static volatile bool s_autojoin = true;
+/* Set while a scan deliberately drops an in-flight connection attempt: the
+ * resulting disconnect event must not start a new attempt under the scan. */
+static volatile bool s_scan_hold;
 static volatile int  s_qos = PROBE_DEFAULT_MQTT_QOS;
 static volatile uint32_t s_pub_period_ms = PROBE_DEFAULT_PUB_PERIOD_MS;
 static volatile float s_tap_thresh_g = PROBE_TAP_THRESH_G;
@@ -263,6 +266,17 @@ static char s_dev_id[24];
 static char s_sta_ssid[33];
 static char s_sta_pass[65];
 static volatile int s_retry;
+
+/* Known networks, tried in this order: the NVS entry first (what the joystick
+ * last saved), then the compiled fallbacks from probe_config.h.  A station
+ * that keeps hearing WIFI_REASON_NO_AP_FOUND from an access point that is no
+ * longer in range would otherwise retry it forever and never try the next. */
+#define WIFI_NET_MAX 4
+typedef struct { char ssid[33]; char pass[65]; } wifi_net_t;
+static wifi_net_t s_nets[WIFI_NET_MAX];
+static int s_net_n;
+static int s_net_i;
+static volatile bool s_scan_failed;
 static esp_mqtt_client_handle_t s_mqtt;
 
 /* --- sensor status shown on the SENSOR page --------------------------- */
@@ -386,7 +400,47 @@ static void wifi_apply_and_connect(const char *ssid, const char *pass)
     esp_wifi_set_config(WIFI_IF_STA, &cfg);
     esp_err_t err = esp_wifi_connect();
     ESP_LOGI(TAG, "wifi connect to '%s' -> %s", ssid, esp_err_to_name(err));
+    s_retry = 0;
     bump();
+}
+
+/* Built at boot and after every menu choice: the NVS credential first, then
+ * the compiled fallbacks, duplicates removed by SSID. */
+static const struct { const char *ssid; const char *pass; } k_fallback[] =
+    PROBE_WIFI_FALLBACKS;
+
+static void nets_build(void)
+{
+    s_net_n = 0;
+    if (s_sta_ssid[0] && s_net_n < WIFI_NET_MAX) {
+        memset(&s_nets[s_net_n], 0, sizeof(s_nets[s_net_n]));
+        strncpy(s_nets[s_net_n].ssid, s_sta_ssid, sizeof(s_nets[s_net_n].ssid) - 1);
+        strncpy(s_nets[s_net_n].pass, s_sta_pass, sizeof(s_nets[s_net_n].pass) - 1);
+        s_net_n++;
+    }
+    for (int i = 0; i < (int)(sizeof(k_fallback) / sizeof(k_fallback[0])); i++) {
+        const char *ssid = k_fallback[i].ssid;
+        if (!ssid || !ssid[0] || s_net_n >= WIFI_NET_MAX) continue;
+        bool dup = false;
+        for (int k = 0; k < s_net_n; k++)
+            if (strcmp(s_nets[k].ssid, ssid) == 0) dup = true;
+        if (dup) continue;
+        memset(&s_nets[s_net_n], 0, sizeof(s_nets[s_net_n]));
+        strncpy(s_nets[s_net_n].ssid, ssid, sizeof(s_nets[s_net_n].ssid) - 1);
+        strncpy(s_nets[s_net_n].pass, k_fallback[i].pass ? k_fallback[i].pass : "",
+                sizeof(s_nets[s_net_n].pass) - 1);
+        s_net_n++;
+    }
+    s_net_i = 0;
+    ESP_LOGI(TAG, "wifi candidates: %d, first='%s'", s_net_n,
+             s_net_n ? s_nets[0].ssid : "-");
+}
+
+static void net_connect(int i)
+{
+    if (s_net_n <= 0) return;
+    s_net_i = ((i % s_net_n) + s_net_n) % s_net_n;
+    wifi_apply_and_connect(s_nets[s_net_i].ssid, s_nets[s_net_i].pass);
 }
 
 static void mqtt_start(void);
@@ -402,10 +456,18 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         ESP_LOGW(TAG, "wifi disconnected, reason=%d", ev ? ev->reason : -1);
         /* The IDF driver does not retry by itself once the station has been
          * started explicitly; without this the probe stays offline after the
-         * first failed handshake. */
-        if (s_autojoin && s_sta_ssid[0] != 0) {
+         * first failed handshake.  After a few rounds on one network, move on
+         * to the next known one instead of retrying a dead SSID forever. */
+        if (!s_scan_hold && s_autojoin && s_sta_ssid[0] != 0) {
             s_retry++;
-            esp_wifi_connect();
+            if (s_net_n > 1 && s_retry >= PROBE_WIFI_TRIES_PER_NET) {
+                s_retry = 0;
+                ESP_LOGW(TAG, "wifi: '%s' unavailable, trying the next network",
+                         s_net_i < s_net_n ? s_nets[s_net_i].ssid : "?");
+                net_connect(s_net_i + 1);
+            } else {
+                esp_wifi_connect();
+            }
         }
         bump();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -438,33 +500,61 @@ static void log_ap_table(const wifi_ap_record_t *recs, int n)
     }
 }
 
+/* A scan is refused with ESP_ERR_WIFI_STATE while the station is in the middle
+ * of a connection attempt ("STA is connecting, scan are not allowed").  That is
+ * exactly the state this probe is in at boot -- it starts joining whatever NVS
+ * remembers before the first scan runs -- and again whenever the remembered
+ * access point is out of range and the retry loop is running.  Dropping the
+ * attempt for the duration of the scan is the only way to get a list, so the
+ * scan is retried after a disconnect instead of being reported as "NO AP". */
+static esp_err_t scan_attempt(const wifi_scan_config_t *sc)
+{
+    esp_err_t err = esp_wifi_scan_start(sc, true);
+    if (err != ESP_ERR_WIFI_STATE) return err;
+    s_scan_hold = true;
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(350));
+    err = esp_wifi_scan_start(sc, true);
+    if (err == ESP_ERR_WIFI_STATE) {
+        vTaskDelay(pdMS_TO_TICKS(900));
+        err = esp_wifi_scan_start(sc, true);
+    }
+    return err;
+}
+
 static void scan_task(void *arg)
 {
     (void)arg;
     bool boot_scanned = false;
-    uint8_t reason = WIFI_REASON_NO_AP_FOUND;
     for (;;) {
         if (!boot_scanned && s_wifi_up == false) {
             /* Let the station settle: a scan issued before the driver has
              * associated can legitimately return an empty list. */
             vTaskDelay(pdMS_TO_TICKS(1500));
             if (!s_wifi_up) {
-                boot_scanned = true;
                 wifi_scan_config_t sc0;
                 memset(&sc0, 0, sizeof(sc0));
-                if (esp_wifi_scan_start(&sc0, true) == ESP_OK) {
+                esp_err_t e0 = scan_attempt(&sc0);
+                if (e0 == ESP_OK) {
                     uint16_t n0 = 16;
                     wifi_ap_record_t r0[16];
                     if (esp_wifi_scan_get_ap_records(&n0, r0) == ESP_OK) {
                         ESP_LOGI(TAG, "boot scan: %u ap(s)", n0);
                         log_ap_table(r0, n0);
                     }
+                    boot_scanned = true;
+                } else {
+                    /* Retry on the next round rather than not at all. */
+                    ESP_LOGW(TAG, "boot scan postponed: %s", esp_err_to_name(e0));
                 }
+                s_scan_hold = false;
+                if (s_autojoin && !s_wifi_up) esp_wifi_connect();
             }
         }
         if (s_scan_wanted) {
             s_scan_wanted = false;
             s_scan_busy = true;
+            s_scan_failed = false;
             const bool was_up = s_wifi_up;
             wifi_scan_config_t sc;
             memset(&sc, 0, sizeof(sc));
@@ -480,7 +570,8 @@ static void scan_task(void *arg)
              * row did nothing at all -- by the time an operator reaches the
              * menu the device is almost always already associated, so the
              * refusal fired every single time and the page just said NO AP. */
-            esp_err_t err = esp_wifi_scan_start(&sc, true);
+            esp_err_t err = scan_attempt(&sc);
+            s_scan_hold = false;
             if (err == ESP_OK) {
                 uint16_t n = AP_MAX;
                 wifi_ap_record_t recs[AP_MAX];
@@ -497,13 +588,15 @@ static void scan_task(void *arg)
                     ESP_LOGI(TAG, "scan found %u ap(s)", (unsigned)n);
                 } else {
                     ESP_LOGW(TAG, "scan returned no record list");
+                    s_scan_failed = true;
                 }
             } else {
                 ESP_LOGW(TAG, "scan failed: %s", esp_err_to_name(err));
+                s_scan_failed = true;
             }
             /* If the dwell did cost the association, put it back rather than
              * leaving the probe offline until the next reconnect attempt. */
-            if (was_up && !s_wifi_up) {
+            if ((was_up || s_autojoin) && !s_wifi_up) {
                 ESP_LOGW(TAG, "scan dropped the link, reconnecting");
                 esp_wifi_connect();
             }
@@ -512,7 +605,6 @@ static void scan_task(void *arg)
         }
         vTaskDelay(pdMS_TO_TICKS(200));
     }
-    (void)reason;
 }
 
 /* ========================================================================
@@ -799,30 +891,76 @@ void probe_mqtt_publish_measurement(float ax1, float ay1, float az1,
  *
  * One message per FIFO drain (about 20 ms, ~133 sample sets).  Base64 keeps the
  * browser side identical to the tap payload, and at 50 messages/s the 33 %
- * expansion is still only ~54 kB/s.  Publishing straight from the capture task
- * is safe because the FIFO buffers 205 ms: a stalled socket delays samples, it
- * does not lose them, as long as the stall stays under that.
- */
+ * expansion is still only ~54 kB/s.
+ *
+ * The capture task must NEVER block on MQTT here.
+ *
+ * This function used to base64-encode and publish inline, from inside the
+ * LSM6DS3 FIFO drain loop.  When the broker or the WLAN socket stalls for a
+ * second or two the publish blocks, the FIFO is no longer drained, it overruns,
+ * and the six-axis channel reads back empty for the rest of the session while
+ * the ToF sensor (on its own task) keeps working.  That is the "IMU has no
+ * signal after a while" failure.
+ *
+ * So the capture task now only copies the batch into a static stage and
+ * returns.  A separate low-priority task (probe_mqtt_stream_pump) does the
+ * encoding and the publish.  If that task falls behind, stream frames are
+ * dropped -- which costs nothing -- instead of the sensor channel dying. */
+static int16_t  s_stream_stage[PROBE_FIFO_BATCH_MAX * 3];
+static int16_t  s_stream_local[PROBE_FIFO_BATCH_MAX * 3];
+static char     s_stream_b64[((PROBE_FIFO_BATCH_MAX * 6) + 2) / 3 * 4 + 8];
+static portMUX_TYPE s_stream_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile int s_stream_busy;
+static int      s_stream_n;
+static int      s_stream_fs;
+
 void probe_mqtt_publish_stream(const int16_t *xyz, int frames, int fs)
 {
     if (!s_wave_stream_on || s_mqtt == NULL || !s_mqtt_up) return;
     if (frames <= 0) return;
-    if (frames > 256) frames = 256;
+    if (frames > PROBE_FIFO_BATCH_MAX) frames = PROBE_FIFO_BATCH_MAX;
+
+    portENTER_CRITICAL(&s_stream_mux);
+    if (!s_stream_busy) {
+        memcpy(s_stream_stage, xyz, (size_t)frames * 6u);
+        s_stream_n = frames;
+        s_stream_fs = fs;
+        s_stream_busy = 1;
+    }
+    portEXIT_CRITICAL(&s_stream_mux);
+}
+
+void probe_mqtt_stream_pump(void)
+{
+    if (!s_wave_stream_on || s_mqtt == NULL || !s_mqtt_up) return;
+
+    int frames;
+    int fs;
+    portENTER_CRITICAL(&s_stream_mux);
+    if (!s_stream_busy) {
+        portEXIT_CRITICAL(&s_stream_mux);
+        return;
+    }
+    frames = s_stream_n;
+    fs = s_stream_fs;
+    memcpy(s_stream_local, s_stream_stage, (size_t)frames * 6u);
+    s_stream_busy = 0;
+    portEXIT_CRITICAL(&s_stream_mux);
 
     size_t olen = 0;
-    if (mbedtls_base64_encode((unsigned char *)s_wave_b64, sizeof(s_wave_b64) - 1,
-                              &olen, (const unsigned char *)xyz,
+    if (mbedtls_base64_encode((unsigned char *)s_stream_b64, sizeof(s_stream_b64) - 1,
+                              &olen, (const unsigned char *)s_stream_local,
                               (size_t)frames * 6u) != 0)
         return;
 
-    static char out[1600];
+    static char out[256 + sizeof(s_stream_b64) + 8];
     int n = snprintf(out, sizeof(out),
                      "{\"dev\":\"%s\",\"pt\":\"P%d\",\"seq\":%lu,"
                      "\"fs\":%d,\"n\":%d,\"d\":\"",
                      s_dev_id, s_point_idx,
                      (unsigned long)(++s_stream_seq), fs, frames);
     if (n <= 0 || (size_t)n + olen + 3u > sizeof(out)) return;
-    memcpy(&out[n], s_wave_b64, olen);
+    memcpy(&out[n], s_stream_b64, olen);
     n += (int)olen;
     out[n++] = '"';
     out[n++] = '}';
@@ -1152,8 +1290,10 @@ static void item_activate(void)
             push_page(PG_SCAN);
             break;
         case ACT_CONNECT_DEF:
-            wifi_apply_and_connect((const char *)PROBE_WIFI_SSID_DEFAULT,
-                                   (const char *)PROBE_WIFI_PASS_DEFAULT);
+            strncpy(s_sta_ssid, PROBE_WIFI_SSID_DEFAULT, sizeof(s_sta_ssid) - 1);
+            strncpy(s_sta_pass, PROBE_WIFI_PASS_DEFAULT, sizeof(s_sta_pass) - 1);
+            nets_build();
+            net_connect(0);
             break;
         case ACT_DROP_WIFI:
             s_autojoin = false;
@@ -1212,11 +1352,12 @@ static void editor_commit(void)
 {
     if (s_edit_target == ED_PASS) {
         strncpy(s_sta_pass, s_editor_buf, sizeof(s_sta_pass) - 1);
+        if (!s_sta_ssid[0])
+            strncpy(s_sta_ssid, PROBE_WIFI_SSID_DEFAULT, sizeof(s_sta_ssid) - 1);
         cfg_save("pass", s_sta_pass);
         if (s_sta_ssid[0]) cfg_save("ssid", s_sta_ssid);
-        wifi_apply_and_connect(s_sta_ssid[0] ? s_sta_ssid
-                                             : (const char *)PROBE_WIFI_SSID_DEFAULT,
-                               s_sta_pass);
+        nets_build();
+        net_connect(0);
     } else if (s_edit_target == ED_BROKER) {
         strncpy(s_broker_uri, s_editor_buf, sizeof(s_broker_uri) - 1);
         cfg_save("broker", s_broker_uri);
@@ -1287,7 +1428,9 @@ void probe_menu_input(probe_dir_t d)
                     memset(s_editor_buf, 0, sizeof(s_editor_buf));
                     s_page = PG_EDIT_PASS;
                 } else {
-                    wifi_apply_and_connect(s_sta_ssid, "");
+                    s_sta_pass[0] = 0;
+                    nets_build();
+                    net_connect(0);
                     pop_page();
                 }
             }
@@ -1412,6 +1555,8 @@ void probe_menu_render(uint8_t *frame)
         draw_title(frame, s_page, 0, 0);
         if (s_scan_busy && s_ap_count == 0) {
             text(frame, 6, 30, "SCANNING", C_DIM, 2);
+        } else if (s_ap_count == 0 && s_scan_failed) {
+            text(frame, 6, 30, "SCAN FAIL", C_BAD, 1);
         } else if (s_ap_count == 0) {
             text(frame, 6, 30, "NO AP", C_BAD, 2);
         } else {
@@ -1519,7 +1664,8 @@ void probe_menu_init(void)
     bump();
 
     /* Credentials come from NVS once the user picked an AP on the joystick,
-     * otherwise the compiled preset, so the probe joins on its own either way. */
+     * otherwise the compiled preset; the compiled fallbacks are appended after
+     * the NVS entry so a board can carry more than one known network. */
     {
         char ssid[33] = {0};
         char pass[65] = {0};
@@ -1527,6 +1673,9 @@ void probe_menu_init(void)
             strncpy(ssid, PROBE_WIFI_SSID_DEFAULT, sizeof(ssid) - 1);
         if (!cfg_load("pass", pass, sizeof(pass)))
             strncpy(pass, PROBE_WIFI_PASS_DEFAULT, sizeof(pass) - 1);
-        wifi_apply_and_connect(ssid, pass);
+        strncpy(s_sta_ssid, ssid, sizeof(s_sta_ssid) - 1);
+        strncpy(s_sta_pass, pass, sizeof(s_sta_pass) - 1);
+        nets_build();
+        net_connect(0);
     }
 }

@@ -1369,6 +1369,19 @@ static void publish_task(void *arg)
     }
 }
 
+/* Stream pump task.  The IMU capture task only stages each FIFO batch; the
+ * base64 encoding and the MQTT publish happen here.  A stalled socket can then
+ * drop stream frames instead of blocking the FIFO drain and killing the
+ * six-axis channel (see the note in probe_menu.c). */
+static void stream_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        probe_mqtt_stream_pump();
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
 /* Joystick to menu-event translator.
  *
  * Direction is committed on the RELEASE edge, so holding the stick over is one
@@ -1533,6 +1546,8 @@ void app_main(void)
     BaseType_t r2 = xTaskCreatePinnedToCore(publish_task,    "publish",     6144, NULL, 3, NULL, 0);
     BaseType_t r3 = xTaskCreatePinnedToCore(waveform_task,   "waveform",    8192, NULL, 5, NULL, 1);
     BaseType_t r4 = xTaskCreatePinnedToCore(menu_task,       "menu",        4096, NULL, 4, NULL, 1);
-    ESP_LOGI(TAG, "tasks: imu=%d pub=%d wf=%d menu=%d free_heap=%u",
-             (int)r1, (int)r2, (int)r3, (int)r4, (unsigned)esp_get_free_heap_size());
+    BaseType_t r5 = xTaskCreatePinnedToCore(stream_task,     "stream",      6144, NULL, 2, NULL, 0);
+    ESP_LOGI(TAG, "tasks: imu=%d pub=%d wf=%d menu=%d stream=%d free_heap=%u",
+             (int)r1, (int)r2, (int)r3, (int)r4, (int)r5,
+             (unsigned)esp_get_free_heap_size());
 }
