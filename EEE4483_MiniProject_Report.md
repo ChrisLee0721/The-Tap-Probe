@@ -582,7 +582,6 @@ claims.
 | D6 | Security as a keyword list | TLS 1.3 with CA-chain validation, per-device credentials, ACL; benchmarked against ETSI EN 303 645 | MILO *b*; Ch. 2.5 | Ch. 7.4, Appendix B.4 |
 | D7 | One ESP32 claimed as a "gateway" | Sensor node in M1; separate concentrator/gateway role in M2 | A node is not a gateway (MILO *b*) | Ch. 3.4, Ch. 7.1 |
 
-
 ---
 
 # 5. Physical Model and Sensor Selection

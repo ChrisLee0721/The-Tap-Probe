@@ -61,6 +61,9 @@ tap_probe_deploy.zip
 05_firmware/tools/mqtt_demo/*.log
 05_firmware/tools/mqtt_demo/.session/
 05_firmware/tools/mqtt_demo/.session_archive/
+tap_probe_deploy/.session/
+tap_probe_deploy/.session_archive/
+tap_probe_deploy/*.log
 
 # ---- throwaway debugging scripts --------------------------------------
 _scratch/

@@ -170,6 +170,7 @@
       <span style="flex:1"></span>
       <button id="btn-auto-ref">自动选基准</button>
       <button id="btn-clear-ref">清空基准</button>
+      <button id="btn-reset-all">清空数据</button>
     </div>
     <div class="grade-line" id="grade-ref">当前基准：—</div>
     <div class="grade-unavailable hidden" id="grade-unavailable">相对分级 API 未就绪</div>
@@ -227,6 +228,10 @@
         <tbody id="cv-table"><tr><td colspan="4" class="hint">等待数据…</td></tr></tbody>
       </table>
       <div class="sub" id="cv-note">CV 为总体标准差／均值，与 06_analyze_tap.py 的 cv_percent 语义一致。</div>
+      <details class="sub" id="feat-legend-wrap">
+        <summary>参数注解（每个特征是什么意思）</summary>
+        <div id="feat-legend"></div>
+      </details>
     </section>
 
     <!-- 原始流模值曲线 -->
@@ -361,6 +366,34 @@ var FEATURES = [
 var CV_FEATURES = ["band_ratio_lh", "f_peak_hz", "f_centroid_hz", "decay_tau_ms",
                    "peak_au", "rms_au", "crest_factor", "kurtosis"];
 
+// 每个特征的简短中文注解：悬停表格里的特征名即可看到，也用于页面底部的图例。
+var FEATURE_NOTES = {
+  f_peak_hz: "主峰频率（Hz）：300–15000 Hz 内幅值最大的频点，抛物线插值到 bin 以下。脱粘面积越大，板振动模态越往低频掉，这个值就越小。",
+  f_centroid_hz: "频谱重心（Hz）：按幅值加权的平均频率，反映“音色重心”。脱粘时能量往低频挪，重心随之下降。",
+  band_ratio_lh: "低频／高频能量比：<1 kHz 与 ≥1 kHz 的功率比。完好面靠近 0.8，脱粘面明显变低（约 0.03–0.2），是判定脱粘的主特征。",
+  decay_tau_ms: "衰减时间常数（ms）：敲击后余振包络的指数衰减快慢。脱粘“嗡嗡”余音长 → 数值大；-1 表示这个窗口里拟合不出来，不能当 0 用。",
+  peak_au: "峰值（满量程归一）：分析窗内加速度绝对值的最大值，1.0 = 传感器满量程。主要反映敲得重不重、接触好不好，不能单独用来判断脱粘。",
+  rms_au: "均方根（满量程归一）：同一窗口的整体能量水平，受敲击力度和耦合影响。",
+  crest_factor: "峰值因子：峰值／均方根，描述波形有多“尖”。数值大说明能量集中在少数尖峰上。",
+  kurtosis: "峭度（四阶标准化矩）：衡量尖峰和离群程度，高斯信号约为 3，越大越尖、越脉冲化。",
+  _cv: "CV% = 总体标准差／均值 × 100，衡量同一类敲击的重复性：越小越稳定。"
+};
+
+// 把注解填进 CV 表下方的折叠图例：悬停表格行仍能看到同样的提示。
+(function renderFeatureLegend() {
+  var box = document.getElementById("feat-legend");
+  if (!box) { return; }
+  var html = "";
+  for (var i = 0; i < CV_FEATURES.length; i++) {
+    var k = CV_FEATURES[i];
+    html += '<div style="padding:3px 0"><span class="k" style="display:inline-block;min-width:130px">'
+      + k + "</span>" + (FEATURE_NOTES[k] || "") + "</div>";
+  }
+  html += '<div style="padding:3px 0"><span class="k" style="display:inline-block;min-width:130px">'
+    + "CV%" + "</span>" + FEATURE_NOTES._cv + "</div>";
+  box.innerHTML = html;
+})();
+
 function el(id) { return document.getElementById(id); }
 function fmt(v, digits) {
   if (v === null || v === undefined) { return "—"; }
@@ -426,7 +459,9 @@ function renderFeatures(tap) {
   var html = "";
   for (var i = 0; i < FEATURES.length; i++) {
     var key = FEATURES[i][0];
-    html += '<tr><td class="k">' + FEATURES[i][1] + "</td><td>"
+    var note = FEATURE_NOTES[key] || "";
+    html += '<tr><td class="k" title="' + note.replace(/"/g, "&quot;") + '">'
+      + FEATURES[i][1] + "</td><td>"
       + fmt(tap.features[key], FEATURES[i][2]) + "</td></tr>";
   }
   html += '<tr><td class="k">fs（Hz）</td><td>' + fmt(tap.fs, 0) + "</td></tr>";
@@ -451,7 +486,8 @@ function renderStats(stats) {
     var debond = (stats.by_verdict && stats.by_verdict.DEBOND
                   && stats.by_verdict.DEBOND.features[key])
       ? stats.by_verdict.DEBOND.features[key].cv : null;
-    html += "<tr><td>" + key + "</td><td>" + fmt(all, 1) + "%</td><td>"
+    html += '<tr><td title="' + (FEATURE_NOTES[key] || "").replace(/"/g, "&quot;")
+      + '">' + key + "</td><td>" + fmt(all, 1) + "%</td><td>"
       + fmt(bonded, 1) + "%</td><td>" + fmt(debond, 1) + "%</td></tr>";
   }
   body.innerHTML = html;
@@ -914,6 +950,27 @@ el("grade-t1").addEventListener("change", function () { gradeState.dirty = true;
 el("grade-t2").addEventListener("change", function () { gradeState.dirty = true; });
 el("btn-auto-ref").addEventListener("click", function () { setReference("auto"); });
 el("btn-clear-ref").addEventListener("click", function () { setReference("clear"); });
+
+// 清空本次会话的全部测量数据：敲击历史、点位表、基准、错误计数。
+// 仪器配置（频带、阈值、窗口长度）不受影响 —— 那是仪器设置，不是测量数据。
+el("btn-reset-all").addEventListener("click", function () {
+  if (!window.confirm("清空本次会话的全部敲击记录、点位表和基准？\n（仪器阈值等配置会保留，不可撤销）")) {
+    return;
+  }
+  postJson("/api/reset", {}).then(function (res) {
+    state.taps = [];
+    state.latest = null;
+    state.tapCount = 0;
+    el("count").textContent = "0 次敲击";
+    renderTimeline();
+    renderFeatures(null);
+    var c = (res && res.cleared) || {};
+    el("grade-msg").textContent = "已清空 " + (c.taps || 0) + " 条敲击记录"
+      + (c.reference ? "，原基准 " + c.reference : "");
+  }).catch(function (err) {
+    el("grade-msg").textContent = "清空失败：" + (err && err.message ? err.message : err);
+  });
+});
 el("points-body").addEventListener("click", function (ev) {
   var target = ev.target;
   if (!target || !target.getAttribute) { return; }
