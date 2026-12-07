@@ -23,8 +23,10 @@ __pycache__/
 05_firmware/build/
 05_firmware/sdkconfig
 05_firmware/sdkconfig.old
-05_firmware/managed_components/
-05_firmware/dependencies.lock
+# NOTE: 05_firmware/managed_components/ and dependencies.lock ARE tracked.
+# ESP-IDF 6.x no longer ships esp-mqtt in the core tree; the official
+# espressif/mqtt 1.1.0 component is vendored here so a clean checkout builds
+# with no network access. See main/idf_component.yml for the declaration.
 
 # ---- editors and OS ----------------------------------------------------
 .vscode/
